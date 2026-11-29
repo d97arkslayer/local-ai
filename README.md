@@ -45,7 +45,7 @@ Nothing starts at boot; nothing needs root.
 
 | Command | Does |
 |---|---|
-| `up / down / restart [svc]` | lifecycle; `svc` = `llm`, `comfy`, `firecrawl`, `gpu` (llm+comfy), `all` |
+| `up / down / restart [svc]` | lifecycle; `svc` = `llm`, `comfy`, `firecrawl`, `gpu` (llm+comfy), `all`. A `llama-server` or ComfyUI started by hand on the service port is stopped too; any other program there makes the command fail (exit 1) unless you pass `--force` |
 | `status [--json]` | services, URLs, loaded model, GPU summary |
 | `models [--json]` | router presets with size and state, pipelines, model files |
 | `load <model>` / `unload [model]` | router model control (waits for the async unload before loading the next) |
@@ -72,7 +72,8 @@ agent that the GPU has one owner, to check `status --json` before switching, and
 
 `bench/bench.py` measures through the real API (short decode, 85k-token prefill + decode, a 213k-token needle test).
 Results for Inkling 2 Mini on an RTX 5080 16 GB + Ryzen 7 9800X3D + 64 GB RAM are in `docs/RESULTS.md`. Headline:
-**~93 tok/s decode with a 256k context**, ~1600 tok/s prefill, needle retrieved at 213k tokens. Mainline llama.cpp
+**~93 tok/s decode on a short prompt with the 256k context loaded** (~69 tok/s at 85k tokens of depth), ~1600 tok/s
+prefill, needle retrieved at 213k tokens. Mainline llama.cpp
 managed 61.5 tok/s at 32k on the same box; the Unsloth build's banded flash attention for Inkling is what makes
 256k fit.
 

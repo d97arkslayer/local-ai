@@ -236,17 +236,17 @@ def frame_lines(s, width, height, big_log):
     """Return [(text, style)] rows; style in {'title','ok','warn','bad','dim',None}."""
     rows = []
     add = lambda t, st=None: rows.append((t[:width - 1], st))
-    add(f" local-ai monitor   {s['time']}   q salir · l logs", "title")
+    add(f" local-ai monitor   {s['time']}   q quit · l logs", "title")
     add("")
     if not big_log:
-        add("SERVICIOS", "title")
+        add("SERVICES", "title")
         for svc, e in s["services"].items():
             if e["healthy"]:
                 mark, st, word = "●", "ok", "up"
             elif e["state"] in ("activating", "reloading"):
-                mark, st, word = "◐", "warn", "arrancando"
+                mark, st, word = "◐", "warn", "starting"
             elif e["state"] == "active":
-                mark, st, word = "◐", "warn", "arrancando"
+                mark, st, word = "◐", "warn", "starting"
             else:
                 mark, st, word = "○", "bad", "down"
             up = ""
@@ -255,59 +255,59 @@ def frame_lines(s, width, height, big_log):
                 up = f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
             extra = ""
             if svc == "llm" and s["llm"]:
-                act = [f"{k} ({'cargado' if v == 'loaded' else 'cargando' if v == 'loading' else v})"
+                act = [f"{k} ({v})"
                        for k, v in s["llm"]["models"].items() if v in ("loaded", "loading", "sleeping")]
-                extra = "  " + (", ".join(act) if act else "sin modelo cargado (carga al primer uso)")
+                extra = "  " + (", ".join(act) if act else "no model loaded (loads on first request)")
             add(f"  {mark} {svc:<10} {word:<10} {up:>6}  :{PORTS[svc]}{extra}", st)
         add("")
         g = s["gpu"]
         add("GPU", "title")
         if g:
-            add(f"  {g['name']}  uso {g['util']:>3}%  VRAM [{bar(g['used'] / g['total'], 18)}] "
+            add(f"  {g['name']}  util {g['util']:>3}%  VRAM [{bar(g['used'] / g['total'], 18)}] "
                 f"{g['used'] / 1024:.1f}/{g['total'] / 1024:.1f} GB  {g['temp']}°C  {g['power']:.0f} W  "
-                f"núcleo {g['sm']} MHz  memoria {g['mem']} MHz",
+                f"core {g['sm']} MHz  memory {g['mem']} MHz",
                 "warn" if g["temp"] >= 80 else None)
         else:
-            add("  nvidia-smi no disponible", "bad")
+            add("  nvidia-smi not available", "bad")
         add("")
         if s["llm"]:
-            add("LLM AHORA", "title")
+            add("LLM NOW", "title")
             sl, live = s["llm"]["slot"], s["live"]
             if not sl:
-                add("  sin modelo cargado", "dim")
+                add("  no model loaded", "dim")
             else:
                 if sl["is_processing"] and live.get("phase") == "gen":
-                    state, st = f"generando · {live['n_gen']} tokens a {live['tg']:.1f} t/s", "warn"
+                    state, st = f"generating · {live['n_gen']} tokens at {live['tg']:.1f} t/s", "warn"
                 elif sl["is_processing"] and live.get("phase") == "prompt":
-                    state, st = f"leyendo prompt · {live['progress'] * 100:.0f}% a {live['pp']:.0f} t/s", "warn"
+                    state, st = f"reading prompt · {live['progress'] * 100:.0f}% at {live['pp']:.0f} t/s", "warn"
                 elif sl["is_processing"]:
-                    state, st = "procesando", "warn"
+                    state, st = "processing", "warn"
                 else:
-                    state, st = "en espera", "ok"
-                add(f"  estado: {state}", st)
+                    state, st = "idle", "ok"
+                add(f"  state: {state}", st)
                 p, c = sl.get("n_prompt_tokens") or 0, sl.get("n_prompt_tokens_cache") or 0
                 ctx = sl.get("n_ctx") or 1
                 hit = f"{c / p * 100:.0f}%" if p else "-"
                 if sl["is_processing"]:
-                    add(f"  prompt {fmt_k(p)} tok · caché {fmt_k(c)} ({hit}) · procesados "
-                        f"{fmt_k(sl.get('n_prompt_tokens_processed'))} · contexto [{bar(p / ctx, 16)}] {fmt_k(p)}/{fmt_k(ctx)}",
+                    add(f"  prompt {fmt_k(p)} tok · cache {fmt_k(c)} ({hit}) · processed "
+                        f"{fmt_k(sl.get('n_prompt_tokens_processed'))} · context [{bar(p / ctx, 16)}] {fmt_k(p)}/{fmt_k(ctx)}",
                         "ok" if p and c / p >= 0.5 else None)
                 else:
                     # idle: the slot keeps the last conversation (prompt + reply) for prefix reuse
-                    add(f"  contexto en caché listo para reutilizar: {fmt_k(p)} tok · [{bar(p / ctx, 16)}] {fmt_k(p)}/{fmt_k(ctx)}", "dim")
+                    add(f"  cached context ready for reuse: {fmt_k(p)} tok · [{bar(p / ctx, 16)}] {fmt_k(p)}/{fmt_k(ctx)}", "dim")
                 if s.get("moe_cache_mib"):
-                    add(f"  caché de expertos MoE en VRAM: {s['moe_cache_mib'] / 1024:.1f} GB (más caché = más t/s)", "dim")
+                    add(f"  MoE expert cache in VRAM: {s['moe_cache_mib'] / 1024:.1f} GB (more cache = more t/s)", "dim")
                 m = s["llm"]["metrics"]
                 if m:
-                    add(f"  servidor: {fmt_k(m.get('prompt_tokens_total'))} tok leídos · {fmt_k(m.get('tokens_predicted_total'))} "
-                        f"generados · {m.get('n_decode_total', 0):.0f} decodes · peticiones en curso "
-                        f"{m.get('requests_processing', 0):.0f}, en cola {m.get('requests_deferred', 0):.0f}", "dim")
+                    add(f"  server: {fmt_k(m.get('prompt_tokens_total'))} tok read · {fmt_k(m.get('tokens_predicted_total'))} "
+                        f"generated · {m.get('n_decode_total', 0):.0f} decodes · requests in progress "
+                        f"{m.get('requests_processing', 0):.0f}, queued {m.get('requests_deferred', 0):.0f}", "dim")
                 else:
-                    add("  métricas del servidor: desactivadas hasta el próximo `local-ai restart llm`", "dim")
+                    add("  server metrics: disabled until the next `local-ai restart llm`", "dim")
             add("")
             reqs = [r for r in s["requests"] if "tg" in r or "pp" in r]
-            add("PETICIONES RECIENTES (~ = estimado desde el log)", "title")
-            add(f"  {'hora':<9}{'prompt':>8}{'caché':>8}{'prefill t/s':>13}{'gen':>7}{'gen t/s':>9}{'total':>8}", "dim")
+            add("RECENT REQUESTS (~ = estimated from the log)", "title")
+            add(f"  {'time':<9}{'prompt':>8}{'cache':>8}{'prefill t/s':>13}{'gen':>7}{'gen t/s':>9}{'total':>8}", "dim")
             room = max(1, height - len(rows) - (14 if s["comfy"] else 10))
             for r in reqs[-room:]:
                 p, c = r.get("prompt"), r.get("cache")
@@ -321,17 +321,17 @@ def frame_lines(s, width, height, big_log):
                 cached = sum(r.get("cache", 0) or 0 for r in reqs)
                 gen = sum(r.get("gen", 0) for r in reqs)
                 avg = sum(r.get("tg", 0) for r in reqs) / n
-                add(f"  total: {n} peticiones · {fmt_k(read)} tok leídos · {fmt_k(cached)} de caché · "
-                    f"{fmt_k(gen)} generados · media {avg:.1f} t/s", "dim")
+                add(f"  total: {n} requests · {fmt_k(read)} tok read · {fmt_k(cached)} from cache · "
+                    f"{fmt_k(gen)} generated · avg {avg:.1f} t/s", "dim")
             else:
-                add("  todavía ninguna: aparecerán aquí al terminar cada petición", "dim")
+                add("  none yet: they show up here as each request finishes", "dim")
             add("")
         if s["comfy"]:
             c = s["comfy"]
             add("COMFYUI", "title")
             last = f"{c['last_s']:.1f} s" if c["last_s"] else "-"
-            add(f"  cola: {c['running']} en curso, {c['pending']} esperando · última: {last} · "
-                f"VRAM libre {c['vram_free_gb']} GB", "warn" if c["running"] else None)
+            add(f"  queue: {c['running']} running, {c['pending']} pending · last: {last} · "
+                f"VRAM free {c['vram_free_gb']} GB", "warn" if c["running"] else None)
             add("")
     add("LOG", "title")
     room = max(1, height - len(rows) - 1)

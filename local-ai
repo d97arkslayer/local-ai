@@ -22,7 +22,8 @@ CONFIG_PATH = Path(os.environ.get("LOCAL_AI_CONFIG", HOME / ".config/local-ai/co
 DEFAULTS = {
     "llm": {"port": 8080, "unit": "local-ai-llm.service", "models_ini": "~/llm/models.ini",
             "default_model": "", "health": "/health"},
-    "comfy": {"port": 8188, "unit": "local-ai-comfy.service", "models_dir": "~/ComfyUI/models", "health": "/system_stats"},
+    "comfy": {"port": 8188, "unit": "local-ai-comfy.service", "models_dir": "~/ComfyUI/models", "dir": "",
+              "health": "/system_stats"},
     "firecrawl": {"enabled": False, "port": 3002, "dir": "~/firecrawl", "health": "/"},
     "pipelines": [],
 }
@@ -39,7 +40,7 @@ def load_config(path=CONFIG_PATH):
                 cfg[k] = v
     for sec in ("llm", "comfy", "firecrawl"):
         for key in ("models_ini", "models_dir", "dir"):
-            if key in cfg[sec]:
+            if cfg[sec].get(key):
                 cfg[sec][key] = Path(os.path.expanduser(str(cfg[sec][key])))
     return cfg
 
@@ -47,6 +48,7 @@ def load_config(path=CONFIG_PATH):
 CFG = load_config()
 MODELS_INI = CFG["llm"]["models_ini"]
 COMFY_MODELS = CFG["comfy"]["models_dir"]
+COMFY_DIR = CFG["comfy"]["dir"] or COMFY_MODELS.parent   # where ComfyUI's main.py lives
 FIRECRAWL_DIR = CFG["firecrawl"]["dir"]
 DEFAULT_MODEL = CFG["llm"]["default_model"]
 
@@ -68,7 +70,7 @@ HELP = """\
 local-ai — start, stop and inspect local AI services that share one GPU
 
 USAGE
-  local-ai <command> [service] [--json]
+  local-ai <command> [service] [--json] [--force]
 
 SERVICES
   llm        llama.cpp router (llama-server --models-preset), OpenAI + Anthropic compatible API
@@ -81,6 +83,8 @@ COMMANDS
   up [svc]          start a service and wait until it answers (default: llm)
   down [svc]        stop services (default: gpu = llm + comfy)
   restart [svc]     stop + start (default: llm)
+                    up/down/restart also stop a llama-server or ComfyUI started by hand on the service port.
+                    Any other program on that port is left alone and the command fails; --force stops it too.
   status            what is running, URLs, loaded LLM model, VRAM          (--json)
   models            LLM models + ComfyUI pipelines and model files          (--json)
   load <model>      load an LLM model now; unloads the other
@@ -136,18 +140,59 @@ def unit_active(svc):
     return run(["systemctl", "--user", "is-active", unit]).stdout.strip() == "active"
 
 
-def port_owner(port):
-    """PID and command of whatever listens on 127.0.0.1:<port>, or None."""
-    out = run(["ss", "-ltnpH", f"sport = :{port}"]).stdout
-    m = re.search(r'pid=(\d+)', out)
-    if not m:
+# Local addresses that answer on 127.0.0.1:<port> / [::1]:<port>. A listener bound to another interface
+# (a LAN or container address) is not the service and is never touched.
+LOCAL_ADDRS = {"127.0.0.1", "::1", "0.0.0.0", "::", "*"}
+
+
+def listener_pid(ss_output, port):
+    """PID of the first loopback/wildcard TCP listener on <port> in `ss -ltnpH` output, or None."""
+    for line in ss_output.splitlines():
+        cols = line.split()
+        if len(cols) < 4 or ":" not in cols[3]:
+            continue
+        addr, _, lport = cols[3].rpartition(":")
+        addr = addr.strip("[]").split("%")[0]
+        m = re.search(r"pid=(\d+)", line)
+        if lport == str(port) and addr in LOCAL_ADDRS and m:
+            return int(m.group(1))
+    return None
+
+
+def service_kind(argv, cwd=None):
+    """'llama-server' or 'comfyui' if the command line is one of the services this CLI runs, else None."""
+    if not argv:
         return None
-    pid = int(m.group(1))
+    if Path(argv[0]).name == "llama-server":
+        return "llama-server"
+    main_py = os.path.realpath(COMFY_DIR / "main.py")
+    for arg in argv[1:]:
+        if Path(arg).name == "main.py" and os.path.realpath(os.path.join(cwd or "/", arg)) == main_py:
+            return "comfyui"
+    return None
+
+
+def port_owner(port):
+    """PID, command and kind of whatever listens on 127.0.0.1:<port>, or None."""
+    pid = listener_pid(run(["ss", "-ltnpH", f"sport = :{port}"]).stdout, port)
+    if pid is None:
+        return None
     try:
-        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode().strip()
+        argv = [a.decode(errors="replace") for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
+        cwd = os.readlink(f"/proc/{pid}/cwd")
     except OSError:
-        cmd = "?"
-    return {"pid": pid, "cmd": cmd}
+        argv, cwd = [], None
+    return {"pid": pid, "cmd": " ".join(argv) or "?", "kind": service_kind(argv, cwd)}
+
+
+def may_stop(owner, force=False):
+    """Only a llama-server or ComfyUI may be stopped; anything else on the port needs --force."""
+    return bool(force or owner.get("kind"))
+
+
+def foreign_msg(svc, owner):
+    return (f"{svc}: port {SERVICES[svc]['port']} is held by pid {owner['pid']} ({owner['cmd'][:120]}), which is "
+            f"neither llama-server nor ComfyUI; not stopping it. Stop it yourself, or re-run with --force to send it SIGTERM")
 
 
 def stray(svc):
@@ -247,7 +292,7 @@ def die(msg, code=1):
 
 # ---------- commands ----------
 
-def cmd_up(target):
+def cmd_up(target, force=False):
     for svc in expand(target, "llm"):
         if svc == "firecrawl":
             print("firecrawl: starting (docker compose up -d) ...")
@@ -257,6 +302,8 @@ def cmd_up(target):
         else:
             st = stray(svc)
             if st:
+                if not may_stop(st, force):
+                    die(foreign_msg(svc, st))
                 print(f"{svc}: port {SERVICES[svc]['port']} is held by an unmanaged process "
                       f"(pid {st['pid']}: {st['cmd'][:80]}); stopping it first")
                 os.kill(st["pid"], 15)
@@ -265,8 +312,13 @@ def cmd_up(target):
             for o in other:
                 if unit_active(o):
                     print(f"{o}: stopping (shares the GPU with {svc})")
-                if stray(o):
-                    os.kill(stray(o)["pid"], 15)
+                st = stray(o)
+                if st and may_stop(st, force):
+                    print(f"{o}: stopping unmanaged process pid {st['pid']} (shares the GPU with {svc})")
+                    os.kill(st["pid"], 15)
+                elif st:   # not one of ours and not in the way of <svc>: leave it alone
+                    print(f"{o}: port {SERVICES[o]['port']} is held by pid {st['pid']} ({st['cmd'][:80]}), "
+                          f"not llama-server/ComfyUI; left running")
             print(f"{svc}: starting ...")
             r = run(["systemctl", "--user", "start", SERVICES[svc]["unit"]])
             if r.returncode:
@@ -285,7 +337,8 @@ def cmd_up(target):
         print("llm: models load on first request, or now with: local-ai load <model>  (see: local-ai models)")
 
 
-def cmd_down(target):
+def cmd_down(target, force=False):
+    blocked = []
     for svc in expand(target, "gpu"):
         if svc == "firecrawl":
             r = run(["docker", "compose", "down"], cwd=FIRECRAWL_DIR)
@@ -294,16 +347,21 @@ def cmd_down(target):
         was = unit_active(svc)
         run(["systemctl", "--user", "stop", SERVICES[svc]["unit"]])
         st = stray(svc)
-        if st:
+        if st and not may_stop(st, force):
+            blocked.append(foreign_msg(svc, st))
+            st = None
+        elif st:
             os.kill(st["pid"], 15)
             print(f"{svc}: stopped unmanaged process pid {st['pid']}")
         print(f"{svc}: {'stopped' if was or st else 'was not running'}")
+    if blocked:
+        die("\n".join(blocked))
 
 
-def cmd_restart(target):
-    cmd_down(target or "llm")
+def cmd_restart(target, force=False):
+    cmd_down(target or "llm", force)
     time.sleep(1)
-    cmd_up(target or "llm")
+    cmd_up(target or "llm", force)
 
 
 def cmd_status(as_json):
@@ -478,15 +536,16 @@ def cmd_monitor(args):
 def main(argv):
     as_json = "--json" in argv
     follow = "-f" in argv or "--follow" in argv
-    args = [a for a in argv if a not in ("--json", "-f", "--follow")]
+    force = "--force" in argv
+    args = [a for a in argv if a not in ("--json", "-f", "--follow", "--force")]
     if not args or args[0] in ("help", "-h", "--help"):
         print(HELP)
         return
     cmd, arg = args[0], (args[1] if len(args) > 1 else None)
     table = {
-        "up": lambda: cmd_up(arg), "start": lambda: cmd_up(arg),
-        "down": lambda: cmd_down(arg), "stop": lambda: cmd_down(arg),
-        "restart": lambda: cmd_restart(arg),
+        "up": lambda: cmd_up(arg, force), "start": lambda: cmd_up(arg, force),
+        "down": lambda: cmd_down(arg, force), "stop": lambda: cmd_down(arg, force),
+        "restart": lambda: cmd_restart(arg, force),
         "status": lambda: cmd_status(as_json), "ps": lambda: cmd_status(as_json),
         "models": lambda: cmd_models(as_json), "ls": lambda: cmd_models(as_json),
         "load": lambda: cmd_load(arg), "unload": lambda: cmd_unload(arg),

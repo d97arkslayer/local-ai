@@ -15,6 +15,7 @@ port = 8188
 unit = "local-ai-comfy.service"
 command = "~/ComfyUI/.venv/bin/python ~/ComfyUI/main.py --listen 127.0.0.1 --port 8188"
 models_dir = "~/ComfyUI/models"
+# dir = "~/ComfyUI"                    # where main.py lives; default: the parent of models_dir
 
 [firecrawl]
 enabled = false                        # true if you run self-hosted Firecrawl with Docker Compose
