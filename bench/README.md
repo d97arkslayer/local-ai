@@ -1,0 +1,19 @@
+# bench
+
+`bench.py` starts its own `llama-server` on port 8099 with the flags you pass and measures, through the real HTTP API:
+
+| test | what | why |
+|---|---|---|
+| `short` | 512 generated tokens from a short prompt | decode speed at depth ~0 |
+| `deep` | ~85k-token prompt, 256 generated tokens | prefill speed and decode at depth |
+| `needle` | ~213k-token prompt with one hidden fact; checks the answer | long context actually works |
+
+```
+python3 bench/bench.py --bin ~/llama.cpp --model model.gguf --label my-run --tests short,deep -- \
+  -c 262144 -fa on -ctk q8_0 -ctv q8_0 --load-mode none --moe-cache-mib auto
+```
+
+`--libs DIR` adds a directory to `LD_LIBRARY_PATH` (a CUDA runtime, for example). One JSON line per run on stdout,
+server log in `bench/logs/<label>.log`. Prompt caching is disabled per request so tests don't reuse each other.
+Run-to-run noise on our box was 1-3%: repeat each config 3+ times and compare medians, change one flag at a time,
+and check quality separately (perplexity or KLD) before trusting a faster quant.

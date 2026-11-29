@@ -1,0 +1,11 @@
+# Rendered by install.sh. Not enabled at boot: started on demand with `local-ai up comfy`.
+[Unit]
+Description=local-ai: ComfyUI
+Conflicts=@LLM_UNIT@
+
+[Service]
+ExecStart=@COMFY_COMMAND@
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+KillMode=control-group

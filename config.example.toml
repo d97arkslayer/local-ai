@@ -1,0 +1,30 @@
+# local-ai config — copy to ~/.config/local-ai/config.toml (install.sh does it) and edit.
+# Paths accept ~. Only what you change needs to be here; everything has a default.
+
+[llm]
+port = 8080
+unit = "local-ai-llm.service"
+# Command the systemd unit runs. It must exec llama-server in router mode, e.g.:
+#   llama-server --models-preset ~/llm/models.ini --models-max 1 --host 127.0.0.1 --port 8080 --cors-origins localhost
+command = "~/llm/llm-server"
+models_ini = "~/llm/models.ini"        # router presets; see presets/models.ini
+default_model = ""                     # used by `local-ai test`; empty = first preset
+
+[comfy]
+port = 8188
+unit = "local-ai-comfy.service"
+command = "~/ComfyUI/.venv/bin/python ~/ComfyUI/main.py --listen 127.0.0.1 --port 8188"
+models_dir = "~/ComfyUI/models"
+
+[firecrawl]
+enabled = false                        # true if you run self-hosted Firecrawl with Docker Compose
+port = 3002
+dir = "~/firecrawl"
+
+# ComfyUI pipelines shown by `local-ai models` (name, what it makes, the command you run, a file that must exist).
+[[pipelines]]
+name = "example"
+kind = "image"
+model = "Your image model"
+run = "python my_generate.py --prompt '...'"
+files = ["diffusion_models/your_model.safetensors"]

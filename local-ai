@@ -1,0 +1,512 @@
+#!/usr/bin/env python3
+"""local-ai — lifecycle of local AI services that share one GPU (llama.cpp router, ComfyUI, Firecrawl).
+
+Run `local-ai help` for usage. Python 3.11+ stdlib only. Config: ~/.config/local-ai/config.toml
+(or $LOCAL_AI_CONFIG); see config.example.toml. https://github.com/ohernandezdev/local-ai
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_PATH = Path(os.environ.get("LOCAL_AI_CONFIG", HOME / ".config/local-ai/config.toml"))
+
+DEFAULTS = {
+    "llm": {"port": 8080, "unit": "local-ai-llm.service", "models_ini": "~/llm/models.ini",
+            "default_model": "", "health": "/health"},
+    "comfy": {"port": 8188, "unit": "local-ai-comfy.service", "models_dir": "~/ComfyUI/models", "health": "/system_stats"},
+    "firecrawl": {"enabled": False, "port": 3002, "dir": "~/firecrawl", "health": "/"},
+    "pipelines": [],
+}
+
+
+def load_config(path=CONFIG_PATH):
+    cfg = json.loads(json.dumps(DEFAULTS))
+    if path.exists():
+        user = tomllib.loads(path.read_text())
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    for sec in ("llm", "comfy", "firecrawl"):
+        for key in ("models_ini", "models_dir", "dir"):
+            if key in cfg[sec]:
+                cfg[sec][key] = Path(os.path.expanduser(str(cfg[sec][key])))
+    return cfg
+
+
+CFG = load_config()
+MODELS_INI = CFG["llm"]["models_ini"]
+COMFY_MODELS = CFG["comfy"]["models_dir"]
+FIRECRAWL_DIR = CFG["firecrawl"]["dir"]
+DEFAULT_MODEL = CFG["llm"]["default_model"]
+
+SERVICES = {
+    "llm": {"unit": CFG["llm"]["unit"], "port": CFG["llm"]["port"], "health": CFG["llm"]["health"], "gpu": True,
+            "desc": "llama.cpp router (llama-server --models-preset)"},
+    "comfy": {"unit": CFG["comfy"]["unit"], "port": CFG["comfy"]["port"], "health": CFG["comfy"]["health"], "gpu": True,
+              "desc": "ComfyUI (image / video)"},
+}
+if CFG["firecrawl"]["enabled"]:
+    SERVICES["firecrawl"] = {"unit": None, "port": CFG["firecrawl"]["port"], "health": CFG["firecrawl"]["health"],
+                             "gpu": False, "desc": "Firecrawl self-hosted (Docker Compose)"}
+GROUPS = {"gpu": ["llm", "comfy"], "all": list(SERVICES)}
+COMFY_PIPELINES = CFG["pipelines"]
+LLM_URL = f"http://127.0.0.1:{SERVICES['llm']['port']}"
+COMFY_URL = f"http://127.0.0.1:{SERVICES['comfy']['port']}"
+
+HELP = """\
+local-ai — start, stop and inspect local AI services that share one GPU
+
+USAGE
+  local-ai <command> [service] [--json]
+
+SERVICES
+  llm        llama.cpp router (llama-server --models-preset), OpenAI + Anthropic compatible API
+  comfy      ComfyUI (image / video pipelines)
+  firecrawl  self-hosted Firecrawl (Docker Compose), only when enabled in the config
+  gpu        = llm + comfy          all = every configured service
+  llm and comfy share the GPU: starting one stops the other (systemd Conflicts=).
+
+COMMANDS
+  up [svc]          start a service and wait until it answers (default: llm)
+  down [svc]        stop services (default: gpu = llm + comfy)
+  restart [svc]     stop + start (default: llm)
+  status            what is running, URLs, loaded LLM model, VRAM          (--json)
+  models            LLM models + ComfyUI pipelines and model files          (--json)
+  load <model>      load an LLM model now; unloads the other
+  unload [model]    unload the loaded LLM model (frees VRAM, router stays up)
+  test [svc]        end-to-end check: LLM answer + tok/s, ComfyUI stats    (--json; default: running ones)
+  gpu               GPU usage: VRAM, temperature, power, processes          (--json)
+  logs <svc> [-f]   service logs (systemd journal / docker compose)
+  monitor           live dashboard: services, GPU, LLM prompt/cache/tok/s per request, ComfyUI queue, logs
+                    (alias: top; --once one frame, --json one snapshot, --watch NDJSON event stream for agents,
+                    --interval N seconds; q quits)
+  help              this text
+
+CONFIG
+  $LOCAL_AI_CONFIG or ~/.config/local-ai/config.toml  (see config.example.toml)
+
+EXIT CODES
+  0 ok · 1 failure (service did not start, test failed) · 2 bad usage
+"""
+
+
+# ---------- helpers ----------
+
+def http_json(url, body=None, timeout=5, method=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method or ("POST" if data else "GET"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read()
+        return json.loads(raw) if raw else {}
+
+
+def healthy(svc):
+    s = SERVICES[svc]
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{s['port']}{s['health']}", timeout=2) as r:
+            return r.status < 500
+    except urllib.error.HTTPError as e:
+        return e.code < 500
+    except Exception:
+        return False
+
+
+def run(cmd, check=False, capture=True, cwd=None):
+    return subprocess.run(cmd, check=check, text=True, cwd=cwd,
+                          stdout=subprocess.PIPE if capture else None,
+                          stderr=subprocess.STDOUT if capture else None)
+
+
+def unit_active(svc):
+    unit = SERVICES[svc]["unit"]
+    if not unit:
+        return None
+    return run(["systemctl", "--user", "is-active", unit]).stdout.strip() == "active"
+
+
+def port_owner(port):
+    """PID and command of whatever listens on 127.0.0.1:<port>, or None."""
+    out = run(["ss", "-ltnpH", f"sport = :{port}"]).stdout
+    m = re.search(r'pid=(\d+)', out)
+    if not m:
+        return None
+    pid = int(m.group(1))
+    try:
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode().strip()
+    except OSError:
+        cmd = "?"
+    return {"pid": pid, "cmd": cmd}
+
+
+def stray(svc):
+    """A process holding the service port that systemd does not manage (e.g. started by hand)."""
+    owner = port_owner(SERVICES[svc]["port"])
+    if not owner or svc == "firecrawl":
+        return None
+    unit = SERVICES[svc]["unit"]
+    main = run(["systemctl", "--user", "show", unit, "-p", "MainPID", "--value"]).stdout.strip()
+    cgroup = Path(f"/proc/{owner['pid']}/cgroup")
+    try:
+        if unit in cgroup.read_text():
+            return None
+    except OSError:
+        pass
+    return owner if str(owner["pid"]) != main else None
+
+
+def gpu_info():
+    if not shutil.which("nvidia-smi"):
+        return None
+    q = run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total,temperature.gpu,power.draw,utilization.gpu",
+             "--format=csv,noheader,nounits"]).stdout.strip().split(", ")
+    procs = run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
+                 "--format=csv,noheader,nounits"]).stdout.strip()
+    plist = []
+    for line in filter(None, procs.splitlines()):
+        pid, name, mem = [x.strip() for x in line.split(",")]
+        plist.append({"pid": int(pid), "process": Path(name).name, "vram_mib": int(mem)})
+    return {"name": q[0], "vram_used_mib": int(q[1]), "vram_total_mib": int(q[2]), "temp_c": int(q[3]),
+            "power_w": float(q[4]), "util_pct": int(q[5]), "processes": plist}
+
+
+def llm_models():
+    """Router view if it is up; otherwise the presets in models.ini."""
+    if healthy("llm"):
+        try:
+            data = http_json(f"{LLM_URL}/models")["data"]
+            out = []
+            for m in data:
+                args = m.get("status", {}).get("args", [])
+                path = args[args.index("--model") + 1] if "--model" in args else None
+                out.append({"id": m["id"], "status": m.get("status", {}).get("value"), "file": path,
+                            "size_gb": round(Path(path).stat().st_size / 1e9, 1) if path and Path(path).exists() else None})
+            return out
+        except Exception:
+            pass
+    out, cur = [], None
+    for line in MODELS_INI.read_text().splitlines():
+        sec = re.match(r"\[(.+)\]", line.strip())
+        if sec:
+            cur = None if sec.group(1) == "*" else {"id": sec.group(1), "status": "router down", "file": None, "size_gb": None}
+            if cur:
+                out.append(cur)
+        elif cur and line.strip().startswith("model ="):
+            p = line.split("=", 1)[1].strip()
+            cur["file"] = p
+            cur["size_gb"] = round(Path(p).stat().st_size / 1e9, 1) if Path(p).exists() else None
+    return out
+
+
+def loaded_llm():
+    return [m["id"] for m in llm_models() if m["status"] in ("loaded", "loading", "sleeping", "unloading")]
+
+
+def unload_and_wait(model, timeout=60):
+    """The router unloads asynchronously: wait until the model is really gone (VRAM freed)."""
+    http_json(f"{LLM_URL}/models/unload", {"model": model}, timeout=60)
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        if {m["id"]: m["status"] for m in llm_models()}.get(model) == "unloaded":
+            return
+        time.sleep(1)
+    die(f"{model} did not unload within {timeout} s; see: local-ai logs llm")
+
+
+def emit(obj, as_json, text):
+    if as_json:
+        print(json.dumps(obj, indent=2, ensure_ascii=False))
+    else:
+        print(text)
+
+
+def expand(target, default):
+    target = target or default
+    if target in GROUPS:
+        return GROUPS[target]
+    if target not in SERVICES:
+        die(f"unknown service '{target}'. Use one of: {', '.join(list(SERVICES) + list(GROUPS))}", 2)
+    return [target]
+
+
+def die(msg, code=1):
+    print(f"local-ai: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ---------- commands ----------
+
+def cmd_up(target):
+    for svc in expand(target, "llm"):
+        if svc == "firecrawl":
+            print("firecrawl: starting (docker compose up -d) ...")
+            r = run(["docker", "compose", "up", "-d"], cwd=FIRECRAWL_DIR)
+            if r.returncode:
+                die(f"firecrawl failed to start:\n{r.stdout[-1500:]}")
+        else:
+            st = stray(svc)
+            if st:
+                print(f"{svc}: port {SERVICES[svc]['port']} is held by an unmanaged process "
+                      f"(pid {st['pid']}: {st['cmd'][:80]}); stopping it first")
+                os.kill(st["pid"], 15)
+                time.sleep(3)
+            other = [o for o in GROUPS["gpu"] if o != svc]
+            for o in other:
+                if unit_active(o):
+                    print(f"{o}: stopping (shares the GPU with {svc})")
+                if stray(o):
+                    os.kill(stray(o)["pid"], 15)
+            print(f"{svc}: starting ...")
+            r = run(["systemctl", "--user", "start", SERVICES[svc]["unit"]])
+            if r.returncode:
+                die(f"{svc} failed to start: {r.stdout.strip()}\nsee: local-ai logs {svc}")
+        t0 = time.time()
+        while time.time() - t0 < 180:
+            if healthy(svc):
+                print(f"{svc}: up at http://127.0.0.1:{SERVICES[svc]['port']}  ({time.time() - t0:.0f}s)")
+                break
+            if svc != "firecrawl" and not unit_active(svc):
+                die(f"{svc} exited during startup; see: local-ai logs {svc}")
+            time.sleep(1)
+        else:
+            die(f"{svc} did not answer within 180 s; see: local-ai logs {svc}")
+    if "llm" in expand(target, "llm"):
+        print("llm: models load on first request, or now with: local-ai load <model>  (see: local-ai models)")
+
+
+def cmd_down(target):
+    for svc in expand(target, "gpu"):
+        if svc == "firecrawl":
+            r = run(["docker", "compose", "down"], cwd=FIRECRAWL_DIR)
+            print("firecrawl: stopped" if r.returncode == 0 else f"firecrawl: stop failed\n{r.stdout[-800:]}")
+            continue
+        was = unit_active(svc)
+        run(["systemctl", "--user", "stop", SERVICES[svc]["unit"]])
+        st = stray(svc)
+        if st:
+            os.kill(st["pid"], 15)
+            print(f"{svc}: stopped unmanaged process pid {st['pid']}")
+        print(f"{svc}: {'stopped' if was or st else 'was not running'}")
+
+
+def cmd_restart(target):
+    cmd_down(target or "llm")
+    time.sleep(1)
+    cmd_up(target or "llm")
+
+
+def cmd_status(as_json):
+    svcs = {}
+    for svc, s in SERVICES.items():
+        up = healthy(svc)
+        entry = {"running": up, "url": f"http://127.0.0.1:{s['port']}", "managed_by": "systemd" if s["unit"] else "docker",
+                 "description": s["desc"]}
+        if s["unit"]:
+            entry["unit_active"] = unit_active(svc)
+            st = stray(svc)
+            if st:
+                entry["unmanaged_process"] = st
+        if svc == "llm" and up:
+            entry["loaded_models"] = loaded_llm()
+        svcs[svc] = entry
+    g = gpu_info()
+    obj = {"services": svcs, "gpu": g}
+    lines = []
+    for svc, e in svcs.items():
+        mark = "●" if e["running"] else "○"
+        extra = ""
+        if svc == "llm" and e["running"]:
+            extra = "  loaded: " + (", ".join(e["loaded_models"]) or "none (loads on first request)")
+        if e.get("unmanaged_process"):
+            extra += f"  [unmanaged pid {e['unmanaged_process']['pid']}]"
+        lines.append(f"{mark} {svc:<10} {'up  ' if e['running'] else 'down'}  {e['url']}{extra}")
+    if g:
+        lines.append(f"\nGPU {g['name']}: {g['vram_used_mib']}/{g['vram_total_mib']} MiB VRAM, {g['temp_c']}°C, "
+                     f"{g['power_w']:.0f} W, {g['util_pct']}% util")
+    emit(obj, as_json, "\n".join(lines))
+
+
+def cmd_models(as_json):
+    llm = llm_models()
+    pipes = []
+    for p in COMFY_PIPELINES:
+        present = all((COMFY_MODELS / f).exists() for f in p["files"])
+        pipes.append({**p, "installed": present})
+    files = {}
+    for d in sorted(COMFY_MODELS.iterdir()) if COMFY_MODELS.exists() else []:
+        if d.is_dir():
+            items = [{"file": f.name, "size_gb": round(f.stat().st_size / 1e9, 1)}
+                     for f in sorted(d.iterdir()) if f.is_file() and f.suffix in (".safetensors", ".gguf", ".ckpt", ".pt")]
+            if items:
+                files[d.name] = items
+    obj = {"llm": llm, "comfy_pipelines": pipes, "comfy_files": files}
+    lines = ["LLM (local-ai up llm · local-ai load <id>)"]
+    for m in llm:
+        lines.append(f"  {m['id']:<28} {str(m['size_gb']) + ' GB':>8}  {m['status']}")
+    lines.append("\nComfyUI pipelines (local-ai up comfy)")
+    for p in pipes:
+        lines.append(f"  {p['name']:<8} {p['kind']:<12} {p['model']:<24} {'installed' if p['installed'] else 'MISSING FILES'}")
+        lines.append(f"           {p['run']}")
+    lines.append("\nComfyUI model files")
+    for d, items in files.items():
+        lines.append(f"  {d}/")
+        for it in items:
+            lines.append(f"    {it['file']:<66} {it['size_gb']:>5} GB")
+    emit(obj, as_json, "\n".join(lines))
+
+
+def cmd_load(model):
+    if not model:
+        die("usage: local-ai load <model>   (see: local-ai models)", 2)
+    if not healthy("llm"):
+        cmd_up("llm")
+    ids = [m["id"] for m in llm_models()]
+    if model not in ids:
+        die(f"unknown model '{model}'. Available: {', '.join(ids)}", 2)
+    for other in loaded_llm():
+        if other != model:
+            unload_and_wait(other)
+            print(f"llm: unloaded {other}")
+    print(f"llm: loading {model} ...")
+    http_json(f"{LLM_URL}/models/load", {"model": model}, timeout=300)
+    t0 = time.time()
+    while time.time() - t0 < 300:
+        st = {m["id"]: m["status"] for m in llm_models()}.get(model)
+        if st == "loaded":
+            print(f"llm: {model} loaded ({time.time() - t0:.0f}s)")
+            return
+        if st not in ("loading", "unloaded", None):
+            break
+        time.sleep(2)
+    die(f"{model} did not load (status: {st}); see: local-ai logs llm")
+
+
+def cmd_unload(model):
+    if not healthy("llm"):
+        print("llm: router is down, nothing loaded")
+        return
+    targets = [model] if model else loaded_llm()
+    if not targets:
+        print("llm: no model loaded")
+    for m in targets:
+        unload_and_wait(m)
+        print(f"llm: unloaded {m}")
+
+
+def cmd_test(target, as_json):
+    svcs = expand(target, None) if target else [s for s in SERVICES if healthy(s)]
+    if not svcs:
+        die("nothing is running; start something with: local-ai up [llm|comfy|firecrawl]")
+    results, ok = {}, True
+    for svc in svcs:
+        if not healthy(svc):
+            results[svc] = {"ok": False, "error": "not running"}
+            ok = False
+            continue
+        try:
+            if svc == "llm":
+                model = (loaded_llm() or [DEFAULT_MODEL or llm_models()[0]["id"]])[0]
+                t0 = time.time()
+                r = http_json(f"{LLM_URL}/v1/chat/completions",
+                              {"model": model, "max_tokens": 600, "ignore_eos": True,
+                               "messages": [{"role": "user", "content": "Write 200 words about the history of the printing press."}]},
+                              timeout=600)
+                tm = r.get("timings", {})
+                msg = r["choices"][0]["message"]
+                generated = tm.get("predicted_n", 0) > 0 and bool(msg.get("content") or msg.get("reasoning_content"))
+                results[svc] = {"ok": generated, "model": model, "tokens": tm.get("predicted_n", 0),
+                                "tok_per_s": round(tm.get("predicted_per_second", 0), 1),
+                                "seconds": round(time.time() - t0, 1)}
+            elif svc == "comfy":
+                s = http_json(f"{COMFY_URL}/system_stats")
+                results[svc] = {"ok": True, "version": s["system"]["comfyui_version"],
+                                "device": s["devices"][0]["name"]}
+            elif svc == "firecrawl":
+                r = http_json(f"http://127.0.0.1:{SERVICES['firecrawl']['port']}/v2/scrape", {"url": "https://example.com", "formats": ["markdown"]},
+                              timeout=120)
+                results[svc] = {"ok": bool(r.get("success")), "chars": len(r.get("data", {}).get("markdown", ""))}
+        except Exception as e:
+            results[svc] = {"ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+        ok &= results[svc]["ok"]
+    lines = []
+    for svc, r in results.items():
+        detail = ", ".join(f"{k}={v}" for k, v in r.items() if k != "ok")
+        lines.append(f"{'PASS' if r['ok'] else 'FAIL'}  {svc:<10} {detail}")
+    emit({"ok": ok, "results": results}, as_json, "\n".join(lines))
+    sys.exit(0 if ok else 1)
+
+
+def cmd_gpu(as_json):
+    g = gpu_info()
+    if not g:
+        die("nvidia-smi not found")
+    lines = [f"{g['name']}: {g['vram_used_mib']}/{g['vram_total_mib']} MiB VRAM, {g['temp_c']}°C, "
+             f"{g['power_w']:.0f} W, {g['util_pct']}% util"]
+    for p in g["processes"]:
+        lines.append(f"  pid {p['pid']:<8} {p['process']:<20} {p['vram_mib']} MiB")
+    emit(g, as_json, "\n".join(lines))
+
+
+def cmd_logs(svc, follow):
+    if svc not in SERVICES:
+        die("usage: local-ai logs <llm|comfy|firecrawl> [-f]", 2)
+    if svc == "firecrawl":
+        cmd = ["docker", "compose", "logs", "--tail", "100"] + (["-f"] if follow else [])
+        os.chdir(FIRECRAWL_DIR)
+    else:
+        cmd = ["journalctl", "--user", "-u", SERVICES[svc]["unit"], "-n", "100", "--no-pager"] + (["-f"] if follow else [])
+    os.execvp(cmd[0], cmd)
+
+
+def cmd_monitor(args):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import local_ai_monitor
+    local_ai_monitor.main(args, SERVICES)
+
+
+def main(argv):
+    as_json = "--json" in argv
+    follow = "-f" in argv or "--follow" in argv
+    args = [a for a in argv if a not in ("--json", "-f", "--follow")]
+    if not args or args[0] in ("help", "-h", "--help"):
+        print(HELP)
+        return
+    cmd, arg = args[0], (args[1] if len(args) > 1 else None)
+    table = {
+        "up": lambda: cmd_up(arg), "start": lambda: cmd_up(arg),
+        "down": lambda: cmd_down(arg), "stop": lambda: cmd_down(arg),
+        "restart": lambda: cmd_restart(arg),
+        "status": lambda: cmd_status(as_json), "ps": lambda: cmd_status(as_json),
+        "models": lambda: cmd_models(as_json), "ls": lambda: cmd_models(as_json),
+        "load": lambda: cmd_load(arg), "unload": lambda: cmd_unload(arg),
+        "test": lambda: cmd_test(arg, as_json),
+        "gpu": lambda: cmd_gpu(as_json),
+        "logs": lambda: cmd_logs(arg, follow),
+        "monitor": lambda: cmd_monitor(argv[1:]), "top": lambda: cmd_monitor(argv[1:]),
+    }
+    if cmd not in table:
+        die(f"unknown command '{cmd}'. Run: local-ai help", 2)
+    table[cmd]()
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")[:300]
+        die(f"HTTP {e.code} from {e.url}: {body}")
+    except urllib.error.URLError as e:
+        die(f"cannot reach service: {e.reason}")
