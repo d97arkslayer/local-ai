@@ -29,7 +29,7 @@ Noise (4 identical runs of the default): ~1-3%. Treat differences under ~3% as t
 | UD-IQ4_XS (Unsloth) | 15.7 GB | 86.1 | 1595 | 65.2 |
 | **AD-IQ4_XS (AtomicChat) — default** | 15.0 GB | 93.1 median (4 runs) | 1602 | 68.6 |
 | AD-Q4_K uncensored | 16.5 GB | 81.4 | 1474 | 64.7 |
-| **AD-IQ4_XS uncensored — default** | 15.1 GB | 94.6 | 1597 | 70.3 |
+| AD-IQ4_XS uncensored | 15.1 GB | 94.6 | 1597 | 70.3 |
 | NVFP4 + uncensored LoRA at runtime | — | 60.3 | — | — |
 | threads 6 / 8 / 16 (NVFP4) | — | 96.7 / 94.3 / 96.3 | ~1710 | ~71.5 |
 

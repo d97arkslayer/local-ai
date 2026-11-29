@@ -75,7 +75,7 @@ class RenderTest(unittest.TestCase):
         rows = mon.frame_lines(self.snapshot(), 60, 40, False)
         self.assertTrue(all(len(t) < 60 for t, _ in rows))
         text = "\n".join(t for t, _ in rows)
-        self.assertIn("generando", text)
+        self.assertIn("generating", text)
         self.assertIn("94%", text)  # 47000/50000 cache share
 
     def test_everything_down(self):
