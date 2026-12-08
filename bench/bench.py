@@ -96,9 +96,11 @@ def main():
     except Exception as e:
         res["error"] = f"{type(e).__name__}: {e}"[:200]
     finally:
-        os.killpg(p.pid, signal.SIGTERM)
-        try:
+        try:  # the server may already have exited (bad flag, OOM): still print the result line
+            os.killpg(p.pid, signal.SIGTERM)
             p.wait(30)
+        except ProcessLookupError:
+            pass
         except subprocess.TimeoutExpired:
             os.killpg(p.pid, signal.SIGKILL)
     print(json.dumps(res), flush=True)
